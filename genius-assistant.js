@@ -90,6 +90,64 @@ function pickAnswer(data) {
   return "";
 }
 
+// ── Daily flashcard route (/card) ───────────────────────────────────────────
+const CARD_SYSTEM = [
+  "You write one study flashcard at a time for a secondary-school student in Egypt (Thanaweya Amma level).",
+  "The card teaches one real scientific term, law, process or fact worth knowing: physics, chemistry, biology, geology or maths.",
+  "",
+  "Write the card in clear Modern Standard Arabic that a school student reads easily.",
+  "Keep the scientific term in Arabic and put the English name or the formula in brackets when it helps, for example: قانون أوم (Ohm's law: V = I \u00d7 R).",
+  "",
+  "Return ONLY a JSON object. No code fences, no commentary, nothing before or after it. Exactly these five keys:",
+  '{"term": "the term, law or process, short", "definition": "two or three short sentences explaining it simply and correctly", "question": "one short question that checks understanding", "answer": "the answer in one or two short sentences", "subject": "one of: \u0641\u064a\u0632\u064a\u0627\u0621\u060c \u0643\u064a\u0645\u064a\u0627\u0621\u060c \u0623\u062d\u064a\u0627\u0621\u060c \u0631\u064a\u0627\u0636\u064a\u0627\u062a\u060c \u062c\u064a\u0648\u0644\u0648\u062c\u064a\u0627\u060c \u0639\u0644\u0648\u0645"}',
+  "",
+  "Rules:",
+  "- The definition must be correct, self-contained, and free of LaTeX or backslash commands. Write symbols plainly: V = I \u00d7 R.",
+  "- The question must be answerable from the definition without giving the answer away.",
+  "- Rotate between subjects; do not default to Ohm's law or photosynthesis every time.",
+  "- Never ask for or mention personal data.",
+  "- If the student names a term, the card must be about that term."
+].join("\n");
+
+function cleanField(v, max) {
+  return typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, max) : "";
+}
+
+function parseCard(text) {
+  if (!text) return null;
+  let s = String(text).trim();
+  s = s.replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  const a = s.indexOf("{");
+  const b = s.lastIndexOf("}");
+  if (a < 0 || b <= a) return null;
+  let obj;
+  try { obj = JSON.parse(s.slice(a, b + 1)); } catch (e) { return null; }
+  const card = {
+    term: cleanField(obj.term, 120),
+    definition: cleanField(obj.definition, 900),
+    question: cleanField(obj.question, 300),
+    answer: cleanField(obj.answer, 600),
+    subject: cleanField(obj.subject, 40)
+  };
+  if (!card.term || !card.definition) return null;
+  return card;
+}
+
+async function callModel(env, messages, maxTokens, temperature) {
+  let lastError = "";
+  for (const model of [MODEL, FALLBACK_MODEL]) {
+    try {
+      const data = await env.AI.run(model, { messages: messages, max_tokens: maxTokens, temperature: temperature });
+      const text = pickAnswer(data);
+      if (text && text.trim()) return { text: text.trim(), model: model, error: "" };
+      lastError = "empty_response";
+    } catch (e) {
+      lastError = String((e && e.message) || e).slice(0, 300);
+    }
+  }
+  return { text: "", model: MODEL, error: lastError };
+}
+
 export default {
   async fetch(request, env) {
     const origin = request.headers.get("Origin") || "";
@@ -116,6 +174,40 @@ export default {
       body = await request.json();
     } catch (e) {
       return json({ error: "bad_json" }, 400, origin);
+    }
+
+    if (url.pathname === "/card" || url.pathname === "/card/") {
+      const cardIp = request.headers.get("CF-Connecting-IP") || "unknown";
+      const cardNow = Date.now();
+      const cardDay = new Date(cardNow).toISOString().slice(0, 10);
+      let ipCount = 1, dayCount = 1;
+      try {
+        ipCount = await bump(env, "ip:" + cardIp + ":" + Math.floor(cardNow / (WINDOW_SECONDS * 1000)), WINDOW_SECONDS * 2);
+        dayCount = await bump(env, "day:" + cardDay, 90000);
+      } catch (e) {}
+      if (ipCount > PER_IP_LIMIT) {
+        return json({ error: "rate_limited", message: "Too many requests from this connection. Try again in a few minutes." }, 429, origin, { "Retry-After": String(WINDOW_SECONDS) });
+      }
+      if (dayCount > DAILY_LIMIT) {
+        return json({ error: "daily_limit", message: "The free quota for today is used up. Try again tomorrow." }, 429, origin, { "Retry-After": "3600" });
+      }
+      const term = typeof body.term === "string" ? body.term.trim().slice(0, 120) : "";
+      const avoid = Array.isArray(body.avoid)
+        ? body.avoid.slice(0, 40).map(function (v) { return cleanField(v, 80); }).filter(Boolean)
+        : [];
+      let cardSystem = CARD_SYSTEM;
+      if (avoid.length) {
+        cardSystem += "\n\nThe student has already seen these terms, so do not repeat any of them: " + avoid.join("\u060c ") + ".";
+      }
+      const cardAsk = term
+        ? "\u0627\u0639\u0645\u0644 \u0643\u0627\u0631\u062a \u0639\u0646 \u0627\u0644\u0645\u0635\u0637\u0644\u062d \u062f\u0647 \u0628\u0627\u0644\u0638\u0628\u0637: " + term
+        : "\u0627\u0639\u0645\u0644 \u0643\u0627\u0631\u062a \u062c\u062f\u064a\u062f \u0627\u0644\u0646\u0647\u0627\u0631\u062f\u0647.";
+      const cardOut = await callModel(env, [{ role: "system", content: cardSystem }, { role: "user", content: cardAsk }], 700, 0.8);
+      const card = parseCard(cardOut.text);
+      if (!card) {
+        return json({ error: "no_card", detail: cardOut.error }, 502, origin);
+      }
+      return json({ card: card, model: cardOut.model }, 200, origin);
     }
 
     const clip = function (v) { return typeof v === "string" ? v.slice(0, 160) : ""; };
